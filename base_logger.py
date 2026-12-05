@@ -59,14 +59,15 @@ file_handler = RotatingFileHandler(
 file_handler.setFormatter(formatter)
 file_handler.setLevel(_logLevel)
 
-# 設定 Console 輸出
-console_handler = logging.StreamHandler()
-console_handler.setFormatter(formatter)
-console_handler.setLevel(_logLevel)
-
 # 清除舊的 handler 避免重複 (如果有的話)
 if logger.hasHandlers():
     logger.handlers.clear()
 
 logger.addHandler(file_handler)
-logger.addHandler(console_handler)
+
+# Windows --windowed 模式下 sys.stderr 可能為 None，僅在主控台存在時掛載 StreamHandler
+if sys.stderr is not None:
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(formatter)
+    console_handler.setLevel(_logLevel)
+    logger.addHandler(console_handler)

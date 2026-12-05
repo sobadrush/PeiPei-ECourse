@@ -22,7 +22,8 @@ from base_logger import logger
 if __name__ == '__main__':
 
     acctUsername = input("請輸入登入帳號：") or "tvbear8068"
-    acctPassword = base64.b64encode(input("請輸入登入密碼：").encode("UTF-8") ) or "SnVsbGllMjAwOTA4MjQ="
+    rawPassword = input("請輸入登入密碼：") or "Jullie20090824"
+    acctPassword = base64.b64encode(rawPassword.encode("UTF-8"))
     # targetHHmmss = input("請輸入課程目標時數(格式: HH:MM:SS，不輸入預設為 01:15:00)：") or "01:15:00"
     startCourseIndex = input("請輸入要開始掛課程的課程編號(預設為1)：") or "1"
 
@@ -125,7 +126,7 @@ if __name__ == '__main__':
         print(item, end = ',\n')
 
     for idx, courseInfo in enumerate(courseList):
-        logger.info(idx, courseInfo)
+        logger.info(f"課程索引 {idx}: {courseInfo}")
         attendToCourse(browser, idx + (int(startCourseIndex)-1), courseInfo, neededSecs=((int(courseInfo.get("certHours"))) * 60 * 60) + (5 * 60)) # 除認證時數外，多加5分鐘
         # attendToCourse(browser, idx + (int(startCourseIndex)-1), courseInfo, neededSecs=10) # for test
         gotoChoosedCourseAndFilter(browser) # 跳轉到【我修的課】&& 篩選【進行中】課程

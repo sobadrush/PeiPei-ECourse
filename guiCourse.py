@@ -6,19 +6,88 @@ import threading
 import base64
 import time
 import logging
+import os
 import queue
 import platform
+import subprocess
+import sys
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service
-from webdriver_manager.chrome import ChromeDriverManager
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException
 
-from myUtils import *
+from myUtils import attendToCourse, check_exists_by_xpath, gotoChoosedCourseAndFilter
 from base_logger import logger
+
+# 預設登入帳號與密碼
+DEFAULT_USERNAME = "tvbear8068"
+DEFAULT_PASSWORD = "Jullie20090824"
+
+
+def get_ui_fonts() -> tuple[str, str]:
+    """依作業系統回傳合適的介面字型與等寬日誌字型"""
+    system_name = platform.system()
+    if system_name == "Windows":
+        return ("Microsoft JhengHei UI", "Consolas")
+    if system_name == "Darwin":
+        return ("Helvetica Neue", "JetBrains Mono")
+    return ("TkDefaultFont", "TkFixedFont")
+
+
+def resolve_resource_path(relative_path: str) -> str:
+    """解析資源檔路徑，相容開發環境與 PyInstaller 打包環境"""
+    base_path = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base_path, relative_path)
+
+
+def build_chrome_service() -> Service:
+    """建立 Chrome Service；於 Windows 環境隱藏 chromedriver 主控台黑窗"""
+    service = Service()
+    if platform.system() == "Windows":
+        service.creation_flags = subprocess.CREATE_NO_WINDOW
+    return service
+
+
+def validate_automation_inputs(
+    username: str,
+    password: str,
+    start_index_str: str,
+    refresh_mins_str: str,
+    extra_mins_str: str,
+) -> tuple[int, int, int]:
+    """
+    驗證使用者於介面輸入的參數。
+    回傳 (start_index, refresh_secs, extra_mins)；若驗證失敗則拋出 ValueError。
+    """
+    if not username.strip() or not password:
+        raise ValueError("請輸入帳號與密碼")
+
+    try:
+        start_index = int(start_index_str.strip())
+    except ValueError as exc:
+        raise ValueError("起始課程索引必須為正整數 (至少為 1)") from exc
+    if start_index < 1:
+        raise ValueError("起始課程索引必須為正整數 (至少為 1)")
+
+    try:
+        refresh_mins = int(refresh_mins_str.strip())
+    except ValueError as exc:
+        raise ValueError("刷新間隔必須為正整數 (至少 1 分鐘)") from exc
+    if refresh_mins < 1:
+        raise ValueError("刷新間隔必須為正整數 (至少 1 分鐘)")
+
+    extra_raw = extra_mins_str.strip()
+    try:
+        extra_mins = int(extra_raw) if extra_raw else 0
+    except ValueError as exc:
+        raise ValueError("補正時間必須為 0 以上的整數") from exc
+    if extra_mins < 0:
+        raise ValueError("補正時間必須為 0 以上的整數")
+
+    return start_index, refresh_mins * 60, extra_mins
 
 class AppHandler(logging.Handler):
     def __init__(self, log_queue):
@@ -69,45 +138,58 @@ class CourseAutomationUI:
         
         self.root.geometry(f'{window_width}x{window_height}+{center_x}+{center_y}')
         self.root.configure(bg="#1a1a2e")
-        self.root.resizable(True, True) # 允許調整大小，避免在某些解析度下顯示不完全
-        
+        self.root.resizable(True, True)  # 允許調整大小，避免在某些解析度下顯示不完全
+
+        # Windows 視窗圖示設定（與 exe 檔案圖示一致）
+        if platform.system() == "Windows":
+            icon_path = resolve_resource_path(os.path.join("build_icons", "Bazzi_icon.ico"))
+            if os.path.exists(icon_path):
+                try:
+                    self.root.iconbitmap(icon_path)
+                except tk.TclError:
+                    pass
+
+        self.ui_font, self.mono_font = get_ui_fonts()
+
         self.style = ttk.Style()
         self.style.theme_use('clam')
-        
+
         # 現代深色主題樣式
         self.style.configure("TFrame", background="#1a1a2e")
-        self.style.configure("TLabel", background="#1a1a2e", foreground="#e8e8e8", font=("Helvetica Neue", 14))
-        self.style.configure("Header.TLabel", font=("Helvetica Neue", 22, "bold"), foreground="#00d4ff", background="#1a1a2e")
-        self.style.configure("Sub.TLabel", font=("Helvetica Neue", 11), foreground="#888888", background="#1a1a2e")
-        self.style.configure("TEntry", font=("Helvetica Neue", 14), padding=8)
-        self.style.configure("TButton", font=("Helvetica Neue", 14, "bold"), padding=12)
-        
+        self.style.configure("TLabel", background="#1a1a2e", foreground="#e8e8e8", font=(self.ui_font, 14))
+        self.style.configure("Header.TLabel", font=(self.ui_font, 22, "bold"), foreground="#00d4ff", background="#1a1a2e")
+        self.style.configure("Sub.TLabel", font=(self.ui_font, 11), foreground="#888888", background="#1a1a2e")
+        self.style.configure("TEntry", font=(self.ui_font, 14), padding=8)
+        self.style.configure("TButton", font=(self.ui_font, 14, "bold"), padding=12)
+
         # 開始按鈕樣式 - 青色
-        self.style.configure("Start.TButton", background="#00d4ff", foreground="#1a1a2e", font=("Helvetica Neue", 15, "bold"))
+        self.style.configure("Start.TButton", background="#00d4ff", foreground="#1a1a2e", font=(self.ui_font, 15, "bold"))
         self.style.map("Start.TButton", background=[('active', '#00b8e6'), ('disabled', '#555555')])
-        
+
         # 暫停按鈕樣式 - 灰色
-        self.style.configure("Pause.TButton", background="#4a4a5a", foreground="#e8e8e8", font=("Helvetica Neue", 15, "bold"))
+        self.style.configure("Pause.TButton", background="#4a4a5a", foreground="#e8e8e8", font=(self.ui_font, 15, "bold"))
         self.style.map("Pause.TButton", background=[('active', '#5a5a6a'), ('disabled', '#3a3a4a')])
-        
+
         # 繼續按鈕樣式 - 綠色
-        self.style.configure("Continue.TButton", background="#2ecc71", foreground="white", font=("Helvetica Neue", 15, "bold"))
+        self.style.configure("Continue.TButton", background="#2ecc71", foreground="white", font=(self.ui_font, 15, "bold"))
         self.style.map("Continue.TButton", background=[('active', '#27ae60')])
-        
-        self.browser = None
-        self.style.configure("Treeview", background="#0f3460", foreground="white", fieldbackground="#0f3460", rowheight=30, font=("Helvetica Neue", 12))
-        self.style.configure("Treeview.Heading", background="#16213e", foreground="white", font=("Helvetica Neue", 13, "bold"), relief="flat")
+
+        self.style.configure("Treeview", background="#0f3460", foreground="white", fieldbackground="#0f3460", rowheight=30, font=(self.ui_font, 12))
+        self.style.configure("Treeview.Heading", background="#16213e", foreground="white", font=(self.ui_font, 13, "bold"), relief="flat")
         self.style.map("Treeview", background=[('selected', '#00d4ff')], foreground=[('selected', '#1a1a2e')])
-        
+
         self.browser = None
         self.is_running = False
         self.is_paused = False
+        self.is_closing = False
+        self.current_page = 1
         self.show_password = False
-        self.log_queue = queue.Queue()
-        
+        self.ui_queue: queue.Queue = queue.Queue()
+
         self.setup_ui()
         self.setup_logging()
-        
+        self._poll_ui_queue()
+
         # 綁定視窗關閉事件
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
 
@@ -150,63 +232,63 @@ class CourseAutomationUI:
         input_container.pack(fill=tk.X, padx=20, pady=10)
 
         # 帳號
-        tk.Label(input_container, text="登入帳號", bg="#16213e", fg="#00d4ff", font=("Helvetica Neue", 14, "bold")).grid(row=0, column=0, sticky=tk.W, pady=8)
-        self.user_entry = tk.Entry(input_container, width=35, font=("Helvetica Neue", 14), bg="#0f3460", fg="white", insertbackground="white", relief="flat", highlightthickness=1, highlightbackground="#00d4ff")
-        self.user_entry.insert(0, "tvbear8068")
+        tk.Label(input_container, text="登入帳號", bg="#16213e", fg="#00d4ff", font=(self.ui_font, 14, "bold")).grid(row=0, column=0, sticky=tk.W, pady=8)
+        self.user_entry = tk.Entry(input_container, width=35, font=(self.ui_font, 14), bg="#0f3460", fg="white", insertbackground="white", relief="flat", highlightthickness=1, highlightbackground="#00d4ff")
+        self.user_entry.insert(0, DEFAULT_USERNAME)
         self.user_entry.grid(row=0, column=1, pady=8, padx=(15, 0), sticky=tk.EW, ipady=6)
 
         # 密碼
-        tk.Label(input_container, text="登入密碼", bg="#16213e", fg="#00d4ff", font=("Helvetica Neue", 14, "bold")).grid(row=1, column=0, sticky=tk.W, pady=8)
-        
+        tk.Label(input_container, text="登入密碼", bg="#16213e", fg="#00d4ff", font=(self.ui_font, 14, "bold")).grid(row=1, column=0, sticky=tk.W, pady=8)
+
         pwd_container = tk.Frame(input_container, bg="#16213e")
         pwd_container.grid(row=1, column=1, pady=8, padx=(15, 0), sticky=tk.EW)
-        
-        self.pass_entry = tk.Entry(pwd_container, font=("Helvetica Neue", 14), bg="#0f3460", fg="white", insertbackground="white", relief="flat", show="●", highlightthickness=1, highlightbackground="#00d4ff")
+
+        self.pass_entry = tk.Entry(pwd_container, font=(self.ui_font, 14), bg="#0f3460", fg="white", insertbackground="white", relief="flat", show="●", highlightthickness=1, highlightbackground="#00d4ff")
         self.pass_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=6)
-        self.pass_entry.insert(0, "Jullie20090824")
-        
-        self.eye_btn = tk.Button(pwd_container, text="🔓", font=("Helvetica Neue", 12), bg="#16213e", fg="#00d4ff", 
+        self.pass_entry.insert(0, DEFAULT_PASSWORD)
+
+        self.eye_btn = tk.Button(pwd_container, text="🔓", font=(self.ui_font, 12), bg="#16213e", fg="#00d4ff",
                                  activebackground="#16213e", activeforeground="#00b8e6",
                                  relief="flat", cursor="hand2", command=self.toggle_password_visibility)
         self.eye_btn.pack(side=tk.LEFT, padx=(5, 0))
 
         # 課程索引
-        tk.Label(input_container, text="起始課程索引", bg="#16213e", fg="#00d4ff", font=("Helvetica Neue", 14, "bold")).grid(row=2, column=0, sticky=tk.W, pady=8)
-        
+        tk.Label(input_container, text="起始課程索引", bg="#16213e", fg="#00d4ff", font=(self.ui_font, 14, "bold")).grid(row=2, column=0, sticky=tk.W, pady=8)
+
         idx_container = tk.Frame(input_container, bg="#16213e")
         idx_container.grid(row=2, column=1, pady=8, padx=(15, 0), sticky=tk.EW)
-        
-        self.index_entry = tk.Entry(idx_container, font=("Helvetica Neue", 14), bg="#0f3460", fg="white", insertbackground="white", relief="flat", highlightthickness=1, highlightbackground="#00d4ff")
+
+        self.index_entry = tk.Entry(idx_container, font=(self.ui_font, 14), bg="#0f3460", fg="white", insertbackground="white", relief="flat", highlightthickness=1, highlightbackground="#00d4ff")
         self.index_entry.insert(0, "1")
         self.index_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=6)
-        
-        tk.Button(idx_container, text="?", font=("Helvetica Neue", 11, "bold"), bg="#16213e", fg="#888888", activebackground="#16213e", activeforeground="white", relief="flat", cursor="hand2",
+
+        tk.Button(idx_container, text="?", font=(self.ui_font, 11, "bold"), bg="#16213e", fg="#888888", activebackground="#16213e", activeforeground="white", relief="flat", cursor="hand2",
                   command=lambda: messagebox.showinfo("說明", "因課程可能有測驗還未做，為避免因測驗沒做程式流程卡住，無法執行其他課程的掛課，此參數為設定要從第幾門課開始掛\n‼️ 對應於「已選課程清單」的 # 欄位\n‼️ 目前功能已會自動跳過100%的課程，此參數常態設1即可", icon='info')).pack(side=tk.LEFT, padx=(5, 0))
 
         # 刷新間隔 (refreshSecs)
-        tk.Label(input_container, text="刷新間隔 (分鐘)", bg="#16213e", fg="#00d4ff", font=("Helvetica Neue", 14, "bold")).grid(row=3, column=0, sticky=tk.W, pady=8)
-        
+        tk.Label(input_container, text="刷新間隔 (分鐘)", bg="#16213e", fg="#00d4ff", font=(self.ui_font, 14, "bold")).grid(row=3, column=0, sticky=tk.W, pady=8)
+
         refresh_container = tk.Frame(input_container, bg="#16213e")
         refresh_container.grid(row=3, column=1, pady=8, padx=(15, 0), sticky=tk.EW)
-        
-        self.refresh_entry = tk.Entry(refresh_container, font=("Helvetica Neue", 14), bg="#0f3460", fg="white", insertbackground="white", relief="flat", highlightthickness=1, highlightbackground="#00d4ff")
+
+        self.refresh_entry = tk.Entry(refresh_container, font=(self.ui_font, 14), bg="#0f3460", fg="white", insertbackground="white", relief="flat", highlightthickness=1, highlightbackground="#00d4ff")
         self.refresh_entry.insert(0, "10")
         self.refresh_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=6)
-        
-        tk.Button(refresh_container, text="?", font=("Helvetica Neue", 11, "bold"), bg="#16213e", fg="#888888", activebackground="#16213e", activeforeground="white", relief="flat", cursor="hand2",
+
+        tk.Button(refresh_container, text="?", font=(self.ui_font, 11, "bold"), bg="#16213e", fg="#888888", activebackground="#16213e", activeforeground="white", relief="flat", cursor="hand2",
                   command=lambda: messagebox.showinfo("說明", "進入課程頁面後，避免「如閒置超過30分鐘，將自動導向首頁，並扣除此30分鐘學習紀錄」，程式會依據所設定的間隔在該課程頁面重整", icon='info')).pack(side=tk.LEFT, padx=(5, 0))
 
         # 補正時間 (extra mins)
-        tk.Label(input_container, text="補正時間 (分鐘)", bg="#16213e", fg="#00d4ff", font=("Helvetica Neue", 14, "bold")).grid(row=4, column=0, sticky=tk.W, pady=8)
-        
+        tk.Label(input_container, text="補正時間 (分鐘)", bg="#16213e", fg="#00d4ff", font=(self.ui_font, 14, "bold")).grid(row=4, column=0, sticky=tk.W, pady=8)
+
         extra_container = tk.Frame(input_container, bg="#16213e")
         extra_container.grid(row=4, column=1, pady=8, padx=(15, 0), sticky=tk.EW)
-        
-        self.extra_mins_entry = tk.Entry(extra_container, font=("Helvetica Neue", 14), bg="#0f3460", fg="white", insertbackground="white", relief="flat", highlightthickness=1, highlightbackground="#00d4ff")
+
+        self.extra_mins_entry = tk.Entry(extra_container, font=(self.ui_font, 14), bg="#0f3460", fg="white", insertbackground="white", relief="flat", highlightthickness=1, highlightbackground="#00d4ff")
         self.extra_mins_entry.insert(0, "5")
         self.extra_mins_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=6)
-        
-        tk.Button(extra_container, text="?", font=("Helvetica Neue", 11, "bold"), bg="#16213e", fg="#888888", activebackground="#16213e", activeforeground="white", relief="flat", cursor="hand2",
+
+        tk.Button(extra_container, text="?", font=(self.ui_font, 11, "bold"), bg="#16213e", fg="#888888", activebackground="#16213e", activeforeground="white", relief="flat", cursor="hand2",
                   command=lambda: messagebox.showinfo("說明", "因操作瀏覽器畫面渲染有延遲時間及 time.sleep 累加，避免累加結果延遲，造成上課時數不足，此欄位用以補足上課時數", icon='info')).pack(side=tk.LEFT, padx=(5, 0))
 
         input_container.columnconfigure(1, weight=1)
@@ -214,32 +296,32 @@ class CourseAutomationUI:
         # 操作按鈕容器
         btn_container = ttk.Frame(left_panel)
         btn_container.pack(fill=tk.X, pady=25)
-        
+
         self.start_btn = ttk.Button(btn_container, text="🚀 開始自動上課", style="Start.TButton", command=self.start_automation)
         self.start_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 8), ipady=8)
-        
+
         self.pause_btn = ttk.Button(btn_container, text="⏸ 暫停", style="Pause.TButton", command=self.toggle_pause, state='disabled')
         self.pause_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(8, 0), ipady=8)
 
         # 日誌區域
-        log_label = tk.Label(left_panel, text="📋 執行日誌", bg="#1a1a2e", fg="#00d4ff", font=("Helvetica Neue", 14, "bold"))
+        log_label = tk.Label(left_panel, text="📋 執行日誌", bg="#1a1a2e", fg="#00d4ff", font=(self.ui_font, 14, "bold"))
         log_label.pack(anchor=tk.W, pady=(10, 5))
-        
-        self.log_area = scrolledtext.ScrolledText(left_panel, height=12, font=("JetBrains Mono", 12), 
-                                                   bg="#0f3460", fg="#e8e8e8", insertbackground="white",
-                                                   relief="flat", state='disabled')
+
+        self.log_area = scrolledtext.ScrolledText(left_panel, height=12, font=(self.mono_font, 11),
+                                                  bg="#0f3460", fg="#e8e8e8", insertbackground="white",
+                                                  relief="flat", state='disabled')
         self.log_area.pack(fill=tk.BOTH, expand=True, pady=5)
-        
+
         # --- 右側內容開始 ---
 
         # 課程清單視窗 (Treeview)
         # 使用 frame 來包裝標題和總選修時數
         tree_header_frame = tk.Frame(right_panel, bg="#1a1a2e")
         tree_header_frame.pack(fill=tk.X, pady=(0, 5))
-        
-        tk.Label(tree_header_frame, text="📚 已選課程清單", bg="#1a1a2e", fg="white", font=("Helvetica Neue", 14, "bold")).pack(side=tk.LEFT)
-        
-        self.total_hours_label = tk.Label(tree_header_frame, text="(總選修時數: 0 小時)", bg="#1a1a2e", fg="#00d4ff", font=("Helvetica Neue", 12))
+
+        tk.Label(tree_header_frame, text="📚 已選課程清單", bg="#1a1a2e", fg="white", font=(self.ui_font, 14, "bold")).pack(side=tk.LEFT)
+
+        self.total_hours_label = tk.Label(tree_header_frame, text="(總選修時數: 0 小時)", bg="#1a1a2e", fg="#00d4ff", font=(self.ui_font, 12))
         self.total_hours_label.pack(side=tk.LEFT, padx=(10, 0))
         
         # Treeview 容器 (包含 Scrollbar)
@@ -272,7 +354,7 @@ class CourseAutomationUI:
         tree_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
         # Info 按鈕 (置於右下方)
-        self.info_btn = tk.Button(right_panel, text="ℹ️", font=("Helvetica Neue", 14), bg="#1a1a2e", fg="#555555",
+        self.info_btn = tk.Button(right_panel, text="ℹ️", font=(self.ui_font, 14), bg="#1a1a2e", fg="#555555",
                                   activebackground="#1a1a2e", activeforeground="white", relief="flat", cursor="hand2",
                                   command=self.show_app_info)
         self.info_btn.pack(side=tk.BOTTOM, anchor=tk.SE, pady=(5, 0))
@@ -307,6 +389,53 @@ class CourseAutomationUI:
         """
         logger.info(message)
 
+    def _poll_ui_queue(self):
+        """於 Tkinter 主執行緒定時消費背景執行緒投遞的 UI 任務"""
+        while True:
+            try:
+                func, done_event, result_box = self.ui_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            try:
+                if not self.is_closing:
+                    result_box["value"] = func()
+            except tk.TclError:
+                pass
+            finally:
+                if done_event is not None:
+                    done_event.set()
+
+        if not self.is_closing:
+            try:
+                self.root.after(30, self._poll_ui_queue)
+            except tk.TclError:
+                pass
+
+    def _run_on_ui(self, func, wait: bool = False):
+        """
+        透過執行緒安全的 Queue 將 UI 操作交由 Tkinter 主執行緒執行，
+        避免背景執行緒直接接觸 Tkinter/Tcl 造成崩潰或 RuntimeError。
+        """
+        if self.is_closing:
+            return None
+
+        if threading.current_thread() is threading.main_thread():
+            try:
+                return func()
+            except tk.TclError:
+                return None
+
+        result_box = {"value": None}
+        if not wait:
+            self.ui_queue.put((func, None, result_box))
+            return None
+
+        done_event = threading.Event()
+        self.ui_queue.put((func, done_event, result_box))
+        done_event.wait(timeout=10.0)
+        return result_box["value"]
+
     def _append_to_ui(self, message):
         """僅將訊息追加到 UI 元件 (由 UILogHandler 呼叫)"""
         def update():
@@ -315,52 +444,58 @@ class CourseAutomationUI:
             self.log_area.see(tk.END)
             self.log_area.configure(state='disabled')
             self.log_area.update_idletasks()
-        
-        self.root.after(0, update)
+
+        self._run_on_ui(update, wait=False)
 
     def start_automation(self):
         if self.is_running:
             return
-        
+
         username = self.user_entry.get()
         password = self.pass_entry.get()
-        start_index = self.index_entry.get()
-        refresh_mins = self.refresh_entry.get()
+        start_index_str = self.index_entry.get()
+        refresh_mins_str = self.refresh_entry.get()
         extra_mins_str = self.extra_mins_entry.get()
-        
-        if not username or not password:
-            messagebox.showwarning("警告", "請輸入帳號與密碼")
-            return
-        
-        # 驗證刷新間隔與補正分鐘為數字
+
         try:
-            refresh_secs = int(refresh_mins) * 60
-            extra_mins_val = int(extra_mins_str) if extra_mins_str else 0
-        except ValueError:
-            messagebox.showwarning("警告", "刷新間隔與補正分鐘必須為數字")
+            start_index, refresh_secs, extra_mins_val = validate_automation_inputs(
+                username, password, start_index_str, refresh_mins_str, extra_mins_str
+            )
+        except ValueError as err:
+            messagebox.showwarning("警告", str(err))
             return
+
+        # 重新啟動前先清空舊的課程清單
+        for item_id in self.course_tree.get_children():
+            self.course_tree.delete(item_id)
+        self.total_hours_label.configure(text="(總選修時數: 0 小時)")
 
         self.is_running = True
         self.is_paused = False
+        self.current_page = 1
         self.start_btn.configure(state='disabled', text="⏳ 執行中...")
         self.pause_btn.configure(state='normal', text="⏸ 暫停", style="Pause.TButton")
         self.log_to_ui("系統啟動中...")
-        
-        # 在新執行緒中運行腳本
-        threading.Thread(target=self.run_logic, args=(username, password, start_index, refresh_secs, extra_mins_val), daemon=True).start()
 
-    def run_logic(self, username, password, start_index, refresh_secs, extra_mins):
+        # 在新執行緒中運行腳本
+        threading.Thread(
+            target=self.run_logic,
+            args=(username.strip(), password, start_index, refresh_secs, extra_mins_val),
+            daemon=True,
+        ).start()
+
+    def run_logic(self, username: str, password: str, start_index: int, refresh_secs: int, extra_mins: int):
         try:
             acctUsername = username
             acctPassword = base64.b64encode(password.encode("UTF-8"))
-            startCourseIndex = start_index
             self.refresh_secs = refresh_secs
             self.extra_mins = extra_mins
 
             self.log_to_ui("正在啟動 Chrome 瀏覽器...")
             options = Options()
-            # 移除 Service(ChromeDriverManager().install())，讓 Selenium 4.x 內建的 Selenium Manager 自動處理
-            self.browser = webdriver.Chrome(options=options)
+            # 使用 Selenium 4 內建 Selenium Manager 自動管理 ChromeDriver，並在 Windows 隱藏主控台黑窗
+            service = build_chrome_service()
+            self.browser = webdriver.Chrome(service=service, options=options)
             self.browser.get("https://moocs.moe.edu.tw/moocs/#/home")
             self.browser.maximize_window()
             self.log_to_ui("瀏覽器已啟動，正在開啟磨課師首頁...")
@@ -380,16 +515,29 @@ class CourseAutomationUI:
             self.browser.find_element(By.CSS_SELECTOR, ".login-link__guide-title").click()
             time.sleep(2)
 
-            # 填寫帳密
+            # 填寫帳密（透過 arguments 傳參避免特殊字元造成 JS 語法問題）
             try:
                 self.log_to_ui("正在填入帳號密碼...")
                 wait = WebDriverWait(self.browser, 10)
                 user_input = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "input[placeholder='請輸入帳號']")))
-                self.browser.execute_script(f'arguments[0].value="{acctUsername}";', user_input)
-                
+                self.browser.execute_script(
+                    "arguments[0].value = arguments[1];"
+                    "arguments[0].dispatchEvent(new Event('input', { bubbles: true }));"
+                    "arguments[0].dispatchEvent(new Event('change', { bubbles: true }));",
+                    user_input,
+                    acctUsername,
+                )
+
                 # 同樣等待密碼框
                 pwd_input = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "input[placeholder='請輸入密碼']")))
-                self.browser.execute_script(f'arguments[0].value="{base64.b64decode(acctPassword).decode("UTF-8")}";', pwd_input)
+                decoded_password = base64.b64decode(acctPassword).decode("UTF-8")
+                self.browser.execute_script(
+                    "arguments[0].value = arguments[1];"
+                    "arguments[0].dispatchEvent(new Event('input', { bubbles: true }));"
+                    "arguments[0].dispatchEvent(new Event('change', { bubbles: true }));",
+                    pwd_input,
+                    decoded_password,
+                )
                 self.log_to_ui("帳密已填入，請在網頁上輸入圖形驗證碼...")
             except TimeoutException:
                 self.log_to_ui("[錯誤] 找不到帳密輸入框，請確認是否已進入正確的登入頁面")
@@ -398,6 +546,9 @@ class CourseAutomationUI:
             # 驗證碼等待
             total_wait = 20
             for i in range(total_wait, 0, -1):
+                if not self.is_running:
+                    self.log_to_ui("使用者已要求停止執行。")
+                    return
                 if not self.browser.find_elements(By.ID, "id15"):
                     self.log_to_ui("偵測到登入完成，繼續執行...")
                     break
@@ -409,101 +560,119 @@ class CourseAutomationUI:
                             btn.style.border = "3px solid red";
                         }}
                     ''')
-                except: pass
+                except Exception:
+                    pass
                 time.sleep(1)
 
             try:
-                if self.browser.find_elements(By.ID, "id15"):
+                if self.is_running and self.browser.find_elements(By.ID, "id15"):
                     self.browser.find_element(By.ID, "id15").click()
-            except: pass
+            except Exception:
+                pass
+
+            if not self.is_running:
+                return
 
             self.log_to_ui("正在跳轉到【我修的課】...")
             gotoChoosedCourseAndFilter(self.browser)
+            self.current_page = 1
             time.sleep(2)
-            
+
             # 1. 爬取所有分頁課程
             self.log_to_ui("正在掃描所有分頁課程...")
             all_courses = self.collect_all_courses()
             self.log_to_ui(f"掃描完成！共找到 {len(all_courses)} 堂課程。")
-            
+
             if not all_courses:
-                 self.log_to_ui("[錯誤] 未找到任何課程，請確認是否已選課。")
-                 return
+                self.log_to_ui("[錯誤] 未找到任何課程，請確認是否已選課。")
+                return
 
             # 過濾起始課程
-            start_num = int(startCourseIndex)
-            target_courses = [c for c in all_courses if c['global_idx'] >= start_num]
-            
-            self.log_to_ui(f"準備上課 - 從第 {start_num} 堂開始，共需執行 {len(target_courses)} 堂")
-            
-            # 重要：掃描結束後，瀏覽器停在最後一頁。必須重置回第一頁，因為 go_to_page 假設從第一頁開始。
+            target_courses = [c for c in all_courses if c['global_idx'] >= start_index]
+
+            self.log_to_ui(f"準備上課 - 從第 {start_index} 堂開始，共需執行 {len(target_courses)} 堂")
+
+            # 重要：掃描結束後瀏覽器停在最後一頁，先重置回第一頁並同步頁碼狀態
             self.log_to_ui("重置頁面狀態，在「我修的課」頁面「重新整理」後，再篩選「進行中」課程...")
             self.browser.refresh()
             time.sleep(2)
             gotoChoosedCourseAndFilter(self.browser)
+            self.current_page = 1
             time.sleep(2)
 
             # 2. 依序執行課程
-            for i, course in enumerate(target_courses):
-                if not self.is_running: 
+            for course in target_courses:
+                if not self.is_running:
                     self.log_to_ui("使用者已要求停止執行。")
                     break
-                
-                # 重新導航到正確頁面
-                # 因為每次 attendToCourse 結束或重新開始，頁面狀態可能重置
-                # 我們需要確保在點擊課程前，位於正確的分頁
+
+                # 依據目前實際頁碼精準導航至目標分頁，避免跳過 100% 課程時造成重複翻頁
                 if not self.go_to_page(course['page']):
-                   self.log_to_ui(f"[錯誤] 無法跳轉到第 {course['page']} 頁，跳過課程：{course['name']}")
-                   continue
+                    self.log_to_ui(f"[錯誤] 無法跳轉到第 {course['page']} 頁，跳過課程：{course['name']}")
+                    continue
 
                 # 在執行任何動作前，先更新 UI 和課程資訊
                 self.update_current_page_info(course['page'], all_courses)
-                
+
                 self.log_to_ui(f"▶ 檢查課程 [{course['global_idx']}/{len(all_courses)}]：{course['name']}")
-                
+
                 # 檢查進度是否已達 100%
                 if "(100%)" in str(course.get('reading_hours', '')):
                     self.log_to_ui(f"⏭ 課程『{course['name']}』進度已達 100%，自動跳過。")
                     continue
-                
-                # 計算所需秒數
+
                 # 計算所需秒數
                 raw_hours = course.get("hours", "0")
                 digits_only = "".join(filter(str.isdigit, str(raw_hours)))
                 cert_hours = int(digits_only) if digits_only else 0
-                
+
                 extra_secs = self.extra_mins * 60
                 target_secs = (cert_hours * 60 * 60) + extra_secs
-                
+
                 self.log_to_ui(f"   認證時數：{cert_hours} 小時，補正：{self.extra_mins} 分鐘，目標累計：{target_secs} 秒")
-                
+
                 # 呼叫 attendToCourse (注意：這裡傳入的是當前頁面的 row_idx)
-                attendToCourse(self.browser, course['row_idx'], {'courseName': course['name']}, 
-                               refreshSecs=self.refresh_secs, neededSecs=target_secs, 
-                               pause_check=lambda: self.is_paused)
-                
-                if not self.is_running: break
+                attendToCourse(
+                    self.browser,
+                    course['row_idx'],
+                    {'courseName': course['name']},
+                    refreshSecs=self.refresh_secs,
+                    neededSecs=target_secs,
+                    pause_check=lambda: self.is_paused,
+                    stop_check=lambda: not self.is_running,
+                )
+
+                if not self.is_running:
+                    break
                 self.log_to_ui(f"✓ 課程『{course['name']}』完成！回到課程列表...")
-                
-                # 回到課程列表首頁
+
+                # 回到課程列表首頁並重置頁碼追蹤
                 gotoChoosedCourseAndFilter(self.browser)
+                self.current_page = 1
                 time.sleep(2)
 
-            self.log_to_ui("🎉 所有課程上課完成！")
-            messagebox.showinfo("完成", "所有課程上課完成！")
+            if self.is_running:
+                self.log_to_ui("🎉 所有課程上課完成！")
+                self._run_on_ui(lambda: messagebox.showinfo("完成", "所有課程上課完成！"))
 
         except Exception as e:
-            logger.error(f"執行出錯: {str(e)}", exc_info=True)
-            self.log_to_ui(f"[錯誤] 執行出錯，詳情請查看日誌檔案: {str(e)}")
-            messagebox.showerror("錯誤", f"發生錯誤: {str(e)}")
+            if not self.is_closing:
+                logger.error(f"執行出錯: {str(e)}", exc_info=True)
+                self.log_to_ui(f"[錯誤] 執行出錯，詳情請查看日誌檔案: {str(e)}")
+                err_msg = str(e)
+                self._run_on_ui(lambda: messagebox.showerror("錯誤", f"發生錯誤: {err_msg}"))
         finally:
             self.is_running = False
             self.is_paused = False
-            self.start_btn.configure(state='normal', text="🚀 開始上課")
-            self.pause_btn.configure(state='disabled', text="⏸ 暫停", style="Pause.TButton")
+            if not self.is_closing:
+                self._run_on_ui(lambda: self.start_btn.configure(state='normal', text="🚀 開始自動上課"))
+                self._run_on_ui(lambda: self.pause_btn.configure(state='disabled', text="⏸ 暫停", style="Pause.TButton"))
             if self.browser:
-                try: self.browser.quit()
-                except: pass
+                try:
+                    self.browser.quit()
+                except Exception:
+                    pass
+                self.browser = None
 
     def toggle_pause(self):
         """切換暫停/繼續狀態"""
@@ -525,32 +694,37 @@ class CourseAutomationUI:
         global_idx = 1
         total_cert_hours = 0
         
-        # 重置總時數顯示
-        self.total_hours_label.configure(text="(總選修時數: 0 小時)")
-        
+        # 重置總時數顯示（透過主執行緒更新）
+        self._run_on_ui(lambda: self.total_hours_label.configure(text="(總選修時數: 0 小時)"))
+
         while True:
-            if not self.is_running: break
-            
+            if not self.is_running:
+                break
+
             # 等待表格載入
             time.sleep(2)
-            
+
             # 抓取當前頁面課程資訊
             script = self._get_scraping_script()
-            
+
             page_data = self.browser.execute_script(script)
-            
+
             if not page_data:
                 break
-                
+
             for row_idx, item in enumerate(page_data):
                 try:
                     c_name = item['name']
                     c_hours = item['hours']
                     c_reading = item['readingTime']
-                    
-                    # 更新 UI Treeview
-                    iid = self.course_tree.insert("", "end", values=(page_num, global_idx, c_name, c_hours, c_reading))
-                    self.course_tree.yview_moveto(1) # 自動捲動到底部
+
+                    # 更新 UI Treeview（同步等待主執行緒回傳 iid）
+                    def _insert_row(p=page_num, idx=global_idx, name=c_name, hrs=c_hours, rdg=c_reading):
+                        row_iid = self.course_tree.insert("", "end", values=(p, idx, name, hrs, rdg))
+                        self.course_tree.yview_moveto(1)  # 自動捲動到底部
+                        return row_iid
+
+                    iid = self._run_on_ui(_insert_row, wait=True)
 
                     course_data = {
                         'page': page_num,
@@ -562,14 +736,15 @@ class CourseAutomationUI:
                         'iid': iid
                     }
                     all_courses.append(course_data)
-                    
+
                     # 累計認證時數
                     digits_only = "".join(filter(str.isdigit, str(c_hours)))
                     if digits_only:
                         total_cert_hours += int(digits_only)
 
-                    self.total_hours_label.configure(text=f"(總選修時數: {total_cert_hours} 小時)")
-                    
+                    total_text = f"(總選修時數: {total_cert_hours} 小時)"
+                    self._run_on_ui(lambda text=total_text: self.total_hours_label.configure(text=text))
+
                     global_idx += 1
                 except Exception as e:
                     self.log_to_ui(f"[警告] 解析課程資料失敗: {str(e)}")
@@ -579,54 +754,70 @@ class CourseAutomationUI:
                 # 檢查 Next 按鈕是否禁用
                 next_btn_disabled_count = self.browser.execute_script(
                     'return document.querySelectorAll("button.mat-paginator-navigation-next[disabled]").length;')
-                
+
                 # 注意：MatPaginator 的 disabled 屬性有時是透過 class 'mat-button-disabled' 或屬性 'disabled'
                 # 這裡檢查 disabled 屬性
                 if next_btn_disabled_count > 0:
                     self.log_to_ui("已到達最後一頁。")
                     break
-                
+
                 # 嘗試點擊下一頁
                 next_btns = self.browser.find_elements(By.CSS_SELECTOR, "button.mat-paginator-navigation-next")
                 if next_btns:
                     next_btn = next_btns[0]
                     # 再次確認 class 是否包含 disabled 樣式
-                    if "mat-button-disabled" in next_btn.get_attribute("class"):
-                         self.log_to_ui("已到達最後一頁 (Disabled Class)。")
-                         break
-                         
+                    btn_class = next_btn.get_attribute("class") or ""
+                    if "mat-button-disabled" in btn_class:
+                        self.log_to_ui("已到達最後一頁 (Disabled Class)。")
+                        break
+
                     self.log_to_ui(f"前往第 {page_num + 1} 頁...")
                     next_btn.click()
                     page_num += 1
-                    time.sleep(1) # 等待切換
+                    self.current_page = page_num
+                    time.sleep(1)  # 等待切換
                 else:
                     break
             except Exception as e:
                 self.log_to_ui(f"[訊息] 無法搜尋下一頁 ({str(e)})，停止掃描。")
                 break
-                
+
         return all_courses
 
-    def go_to_page(self, target_page):
-        """跳轉到指定分頁"""
+    def go_to_page(self, target_page: int) -> bool:
+        """依據目前實際頁碼精準跳轉至指定分頁，避免跳過課程時重複翻頁"""
         try:
-            # 簡單實作：目前我們都在第1頁 (因為每次都回到 filters)，所以需要點擊 Next (target_page - 1) 次
-            # 改進：檢查當前頁碼比較好，但這裡先假設每次都從頭開始
-            current_page = 1
-            
-            if target_page == 1:
+            if target_page < 1:
+                return False
+
+            # 已在目標頁時無須翻頁
+            if target_page == self.current_page:
                 return True
-                
-            for _ in range(target_page - 1):
-                if not self.is_running: return False
-                
-                next_btns = self.browser.find_elements(By.CSS_SELECTOR, "button.mat-paginator-navigation-next")
-                if next_btns:
-                    next_btns[0].click()
-                    time.sleep(0.5)
-                else:
+
+            # 若目標頁小於目前頁碼，先重置回第 1 頁再向後翻頁
+            if target_page < self.current_page:
+                gotoChoosedCourseAndFilter(self.browser)
+                self.current_page = 1
+                time.sleep(2)
+
+            steps = target_page - self.current_page
+            for _ in range(steps):
+                if not self.is_running:
                     return False
-            
+
+                next_btns = self.browser.find_elements(By.CSS_SELECTOR, "button.mat-paginator-navigation-next")
+                if not next_btns:
+                    return False
+
+                next_btn = next_btns[0]
+                btn_class = next_btn.get_attribute("class") or ""
+                if next_btn.get_attribute("disabled") is not None or "mat-button-disabled" in btn_class:
+                    return False
+
+                next_btn.click()
+                self.current_page += 1
+                time.sleep(0.5)
+
             time.sleep(1)
             return True
         except Exception as e:
@@ -707,15 +898,17 @@ class CourseAutomationUI:
                     course['reading_hours'] = new_reading
                     course['hours'] = new_hours
                     
-                    # 更新 UI
-                    if 'iid' in course:
-                        self.course_tree.item(course['iid'], values=(
-                            course['page'], 
-                            course['global_idx'], 
-                            course['name'], 
-                            new_hours, 
-                            new_reading
-                        ))
+                    # 更新 UI（透過主執行緒執行）
+                    if course.get('iid'):
+                        row_values = (
+                            course['page'],
+                            course['global_idx'],
+                            course['name'],
+                            new_hours,
+                            new_reading,
+                        )
+                        iid = course['iid']
+                        self._run_on_ui(lambda target_iid=iid, vals=row_values: self.course_tree.item(target_iid, values=vals))
                     
         except Exception as e:
             self.log_to_ui(f"[警告] 更新頁面資訊失敗: {str(e)}")
@@ -759,10 +952,10 @@ class CourseAutomationUI:
 
         for text in info_text:
             lbl = tk.Label(content_frame, text=text, bg="#16213e", fg="#e8e8e8",
-                           font=("Helvetica Neue", 13), anchor="w", justify=tk.LEFT)
+                           font=(self.ui_font, 13), anchor="w", justify=tk.LEFT)
             lbl.pack(fill=tk.X, pady=4)
 
-        close_btn = tk.Button(content_frame, text="確定", font=("Helvetica Neue", 11, "bold"),
+        close_btn = tk.Button(content_frame, text="確定", font=(self.ui_font, 11, "bold"),
                               bg="#00d4ff", fg="#1a1a2e", activebackground="#00b8e6",
                               relief="flat", cursor="hand2", padx=20, command=info_win.destroy)
         close_btn.pack(pady=(15, 0))
@@ -773,16 +966,27 @@ class CourseAutomationUI:
             if not messagebox.askokcancel("退出", "程式正在執行中，確定要退出嗎？\n(將會自動關閉瀏覽器)"):
                 return
             self.is_running = False  # 停止迴圈
-        
+
+        self.is_closing = True
         self.log_to_ui("正在關閉程式與釋放資源...")
-        
+
+        # 喚醒所有等待 UI 佇列回應的背景執行緒，避免關閉時卡住
+        while True:
+            try:
+                _, done_event, _ = self.ui_queue.get_nowait()
+                if done_event is not None:
+                    done_event.set()
+            except queue.Empty:
+                break
+
         # 安全關閉瀏覽器
         if self.browser:
             try:
                 self.browser.quit()
             except Exception:
                 pass
-        
+            self.browser = None
+
         self.root.destroy()
 
 if __name__ == "__main__":
